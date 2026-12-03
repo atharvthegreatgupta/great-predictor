@@ -10,4 +10,3 @@ joblib
 shap
 python-dotenv
 google-genai
-transformers

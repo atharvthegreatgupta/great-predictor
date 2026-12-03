@@ -1,8 +1,5 @@
-﻿import torch
-import torch.nn.functional as F
-from transformers import AutoTokenizer, AutoModel
-
-MODEL_NAME = "microsoft/codebert-base"
+﻿import os
+import numpy as np
 
 HUMAN_CP_ANCHORS = [
     "#include <bits/stdc++.h>\nusing namespace std;\nusing ll = long long;\nint main(){ios::sync_with_stdio(0);cin.tie(0);int n;cin>>n;vector<ll> a(n);for(int i=0;i<n;i++)cin>>a[i];sort(a.begin(),a.end());cout<<a[n-1]-a[0]<<'\\n';}",
@@ -16,40 +13,67 @@ LLM_STYLE_ANCHORS = [
     "// Step 1: Read input dimensions and initialize the graph representation\n#include <iostream>\n#include <vector>\n\nclass GraphSolver {\npublic:\n    // Depth-First Search helper to traverse connected components\n    void performDFS(int currentVertex, const std::vector<std::vector<int>>& graph, std::vector<bool>& visited) {\n        visited[currentVertex] = true;\n        for (int adjacentVertex : graph[currentVertex]) {\n            if (!visited[adjacentVertex]) {\n                performDFS(adjacentVertex, graph, visited);\n            }\n        }\n    }\n};",
 ]
 
+try:
+    import torch
+    import torch.nn.functional as F
+    from transformers import AutoTokenizer, AutoModel
+    HAS_TORCH = True
+except ImportError:
+    HAS_TORCH = False
+
+USE_LOCAL_CODEBERT = HAS_TORCH and os.getenv("USE_CLOUD_EMBEDDINGS", "false").lower() != "true"
+MODEL_NAME = "microsoft/codebert-base" if USE_LOCAL_CODEBERT else "gemini-embedding-001"
+
 _state = {
+    "ready": False,
     "tokenizer": None,
     "model": None,
+    "client": None,
     "human_proto": None,
     "llm_proto": None,
 }
 
 
-def _embed(code_list: list[str]) -> torch.Tensor:
-    tokenizer = _state["tokenizer"]
-    model = _state["model"]
-    inputs = tokenizer(
-        code_list,
-        padding=True,
-        truncation=True,
-        max_length=512,
-        return_tensors="pt",
-    )
-    with torch.no_grad():
-        outputs = model(**inputs)
-        mask = inputs["attention_mask"].unsqueeze(-1).float()
-        pooled = (outputs.last_hidden_state * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
-        return F.normalize(pooled, p=2, dim=-1)
+def _l2_normalize(mat: np.ndarray) -> np.ndarray:
+    norms = np.linalg.norm(mat, axis=-1, keepdims=True)
+    return mat / np.maximum(norms, 1e-9)
+
+
+def _embed(code_list: list[str]) -> np.ndarray:
+    if USE_LOCAL_CODEBERT:
+        inputs = _state["tokenizer"](
+            code_list, padding=True, truncation=True, max_length=512, return_tensors="pt"
+        )
+        with torch.no_grad():
+            outputs = _state["model"](**inputs)
+            mask = inputs["attention_mask"].unsqueeze(-1).float()
+            pooled = (outputs.last_hidden_state * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
+            return F.normalize(pooled, p=2, dim=-1).cpu().numpy()
+    else:
+        from google.genai import types
+        res = _state["client"].models.embed_content(
+            model="gemini-embedding-001",
+            contents=code_list,
+            config=types.EmbedContentConfig(task_type="SEMANTIC_SIMILARITY"),
+        )
+        mat = np.asarray([e.values for e in res.embeddings], dtype=np.float32)
+        return _l2_normalize(mat)
 
 
 def _ensure_loaded():
-    if _state["model"] is not None:
+    if _state["ready"]:
         return
-    print("Loading CodeBERT (microsoft/codebert-base)...")
-    _state["tokenizer"] = AutoTokenizer.from_pretrained(MODEL_NAME)
-    _state["model"] = AutoModel.from_pretrained(MODEL_NAME)
-    _state["model"].eval()
-    _state["human_proto"] = F.normalize(_embed(HUMAN_CP_ANCHORS).mean(dim=0, keepdim=True), p=2, dim=-1)
-    _state["llm_proto"] = F.normalize(_embed(LLM_STYLE_ANCHORS).mean(dim=0, keepdim=True), p=2, dim=-1)
+    if USE_LOCAL_CODEBERT:
+        _state["tokenizer"] = AutoTokenizer.from_pretrained(MODEL_NAME)
+        _state["model"] = AutoModel.from_pretrained(MODEL_NAME)
+        _state["model"].eval()
+    else:
+        from google import genai
+        _state["client"] = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+
+    _state["human_proto"] = _l2_normalize(_embed(HUMAN_CP_ANCHORS).mean(axis=0, keepdims=True))
+    _state["llm_proto"] = _l2_normalize(_embed(LLM_STYLE_ANCHORS).mean(axis=0, keepdims=True))
+    _state["ready"] = True
 
 
 def analyze_code_stylometry(submitted_code: str) -> dict:
@@ -69,10 +93,11 @@ def analyze_code_stylometry(submitted_code: str) -> dict:
     sim_human = float((emb @ _state["human_proto"].T).item())
     sim_llm = float((emb @ _state["llm_proto"].T).item())
 
-    # Temperature-scaled softmax over prototype cosine similarities
-    logits = torch.tensor([sim_llm / 0.015, sim_human / 0.015])
-    probs = torch.softmax(logits, dim=0)
-    ai_prob = round(float(probs[0].item()) * 100.0, 1)
+    temp = 0.015 if USE_LOCAL_CODEBERT else 0.025
+    logits = np.array([sim_llm / temp, sim_human / temp], dtype=np.float64)
+    logits -= logits.max()
+    probs = np.exp(logits) / np.exp(logits).sum()
+    ai_prob = round(float(probs[0]) * 100.0, 1)
 
     if ai_prob >= 65.0:
         signal = "LLM_LIKE_STYLE"
