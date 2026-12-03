@@ -1,0 +1,9 @@
+{
+  "train_rows": 9434,
+  "test_rows": 2280,
+  "solve_rate": 0.9405,
+  "baseline_roc_auc": 0.6977,
+  "baseline_brier": 0.0397,
+  "lgbm_roc_auc": 0.6641,
+  "lgbm_brier": 0.1591
+}

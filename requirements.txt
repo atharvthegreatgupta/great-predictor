@@ -1,0 +1,13 @@
+﻿fastapi
+uvicorn[standard]
+pydantic
+requests
+numpy
+pandas
+scikit-learn
+lightgbm
+joblib
+shap
+python-dotenv
+google-genai
+transformers
